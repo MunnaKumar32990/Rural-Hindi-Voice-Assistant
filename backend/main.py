@@ -1,5 +1,6 @@
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, UploadFile, HTTPException, BackgroundTasks
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import json, requests, os, openai
@@ -9,6 +10,11 @@ from pathlib import Path
 from functools import lru_cache
 import asyncio
 import time
+import logging
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # Initialize FastAPI first
 app = FastAPI()
@@ -19,6 +25,8 @@ api_key = os.getenv("OPENAI_API_KEY")
 if api_key:
     # Remove any whitespace or newlines
     api_key = api_key.strip()
+    logger.info(f"Loaded API Key (first 5 chars): {api_key[:5]}...{api_key[-5:]}")
+    logger.info(f"Loaded API Key Length: {len(api_key)}")
 
 def is_valid_api_key(key: str) -> bool:
     """Validate OpenAI API key format"""
@@ -33,24 +41,25 @@ client = OpenAI(
     api_key=api_key,
     timeout=30.0
 )
+logger.info(f"OpenAI client initialized with key: {api_key[:5]}...{api_key[-5:]}")
 
 @app.on_event("startup")
 async def startup_event():
     # Create temp directory first
-    temp_dir = Path("temp_audio")
+    temp_dir = Path("../temp_audio")
     temp_dir.mkdir(exist_ok=True)
     
     if not is_valid_api_key(api_key):
-        print(f"API key format is invalid")
-        raise ValueError("Invalid API key format")
+        logger.error("OpenAI API key is invalid or missing. Please set a valid OPENAI_API_KEY in your .env file.")
+        raise ValueError("Invalid OpenAI API Key")
     
-    print("API key format is valid, continuing startup...")
+    logger.info("OpenAI API key is valid. Continuing startup...")
 
 # ----- Load Data -----
-with open("backend/data/market_prices.json", "r", encoding="utf-8") as f:
+with open("data/market_prices.json", "r", encoding="utf-8") as f:
     MARKET_PRICES = json.load(f)
 
-with open("backend/data/schemes.json", "r", encoding="utf-8") as f:
+with open("data/schemes.json", "r", encoding="utf-8") as f:
     SCHEMES = json.load(f)
 
 # ----- Models -----
@@ -60,6 +69,9 @@ SUPPORTED_DIALECTS = {
     "bhojpuri": "भोजपुरी",
     "awadhi": "अवधी",
     "bundeli": "बुंदेली",
+    "marathi": "मराठी",
+    "gujarati": "ગુજરાતી",
+    "punjabi": "ਪੰਜਾਬੀ",
 }
 
 class Query(BaseModel):
@@ -72,34 +84,14 @@ def get_cached_response(query: str) -> str:
     return None  # Will be filled by actual responses
 
 # ----- Tools -----
-def get_weather(city="दिल्ली"):
-    url = "https://api.open-meteo.com/v1/forecast?latitude=28.6&longitude=77.2&current_weather=true"
-    resp = requests.get(url)
-    if resp.status_code == 200:
-        data = resp.json()
-        temp = data["current_weather"]["temperature"]
-        return f"{city} में वर्तमान तापमान {temp}°C है।"
-    return "मौसम डेटा अभी उपलब्ध नहीं है।"
-
-def get_price(item):
-    if item in MARKET_PRICES:
-        price = MARKET_PRICES[item]["price_inr"]
-        unit = MARKET_PRICES[item]["unit"]
-        return f"आज {item} का भाव ₹{price} प्रति {unit} है।"
-    return "क्षमा करें, यह भाव उपलब्ध नहीं है।"
-
-def get_scheme(query):
-    for scheme in SCHEMES:
-        if scheme["keyword"] in query:
-            return scheme["summary"]
-    return "इस योजना की जानकारी उपलब्ध नहीं है।"
+# Removed redundant functions: get_weather, get_price, get_scheme
 
 # ----- Endpoint -----
 # Update the ask endpoint to properly handle OpenAI chat completion
 # Add more keywords for better query matching
-WEATHER_KEYWORDS = ["मौसम", "बारिश", "ठंड", "तापमान", "गरमी"]
-PRICE_KEYWORDS = ["भाव", "दाम", "कीमत", "रेट"]
-SCHEME_KEYWORDS = ["योजना", "सरकारी", "सहायता", "सब्सिडी", "किसान"]
+WEATHER_KEYWORDS = ["मौसम", "बारिश", "ठंड", "तापमान", "गरमी", "जलवायु", "कैसा है मौसम", "आज का मौसम", "धूप", "बादल"]
+PRICE_KEYWORDS = ["भाव", "दाम", "कीमत", "रेट", "कितना", "मूल्य", "क्या भाव", "फसल का दाम"]
+SCHEME_KEYWORDS = ["योजना", "सरकारी", "सहायता", "सब्सिडी", "किसान", "स्कीम", "लाभ", "सरकारी योजना", "पेंशन", "ग्रामीणी"]
 
 @app.post("/ask")
 async def ask(query: Query):
@@ -109,14 +101,30 @@ async def ask(query: Query):
 
     # Enhanced domain-specific queries
     if any(word in text for word in WEATHER_KEYWORDS):
-        response = get_weather("दिल्ली")
+        url = "https://api.open-meteo.com/v1/forecast?latitude=28.6&longitude=77.2&current_weather=true"
+        resp = requests.get(url)
+        if resp.status_code == 200:
+            data = resp.json()
+            temp = data["current_weather"]["temperature"]
+            response = f"दिल्ली में वर्तमान तापमान {temp}°C है।"
+        else:
+            response = "मौसम डेटा अभी उपलब्ध नहीं है।"
     elif any(word in text for word in PRICE_KEYWORDS):
         for item in MARKET_PRICES:
             if item in text:
-                response = get_price(item)
+                price = MARKET_PRICES[item]["price_inr"]
+                unit = MARKET_PRICES[item]["unit"]
+                response = f"आज {item} का भाव ₹{price} प्रति {unit} है।"
                 break
+        if not response:
+            response = "क्षमा करें, यह भाव उपलब्ध नहीं है।"
     elif any(word in text for word in SCHEME_KEYWORDS):
-        response = get_scheme(text)
+        for scheme in SCHEMES:
+            if scheme["keyword"] in text:
+                response = scheme["summary"]
+                break
+        if not response:
+            response = "इस योजना की जानकारी उपलब्ध नहीं है।"
 
     # If no domain-specific response, use GPT
     if not response:
@@ -124,10 +132,12 @@ async def ask(query: Query):
             completion = client.chat.completions.create(
                 model="gpt-3.5-turbo",
                 messages=[
-                    {"role": "system", "content": f"""You are a helpful assistant for rural India. 
-                     Respond in {dialect} dialect using simple words and clear language.
-                     Keep responses short and practical.
-                     Focus on agricultural and rural topics."""},
+                    {"role": "system", "content": f"""आप ग्रामीण भारत के लिए एक सहायक हैं। 
+                    आपका काम उपयोगकर्ताओं को स्थानीय भाषा में सटीक और व्यावहारिक जानकारी प्रदान करना है।
+                    आपको मौसम, कृषि, सरकारी योजनाओं और आवश्यक सेवाओं से संबंधित सवालों के जवाब देने हैं।
+                    कृपया {dialect} बोली में सरल शब्दों और स्पष्ट भाषा का प्रयोग करके उत्तर दें।
+                    जवाब संक्षिप्त और सीधे मुद्दे पर होने चाहिए।
+                    यदि सीधे तौर पर कोई जानकारी उपलब्ध न हो, तो भी विनम्रता से जवाब दें।"""},
                     {"role": "user", "content": text}
                 ],
                 temperature=0.7,
@@ -135,8 +145,8 @@ async def ask(query: Query):
             )
             response = completion.choices[0].message.content
         except Exception as e:
-            response = "क्षमा करें, मैं अभी उत्तर नहीं दे पा रहा हूं।"
-            print(f"OpenAI Error: {str(e)}")
+            response = "क्षमा करें, मैं अभी उत्तर नहीं दे पा रहा हूं। कृपया बाद में पुनः प्रयास करें।"
+            logger.error(f"OpenAI Chat Completion Error: {str(e)}")
 
     return {"answer": response}
 
@@ -146,21 +156,22 @@ async def transcribe_audio(file: UploadFile = File(...), dialect: str = "hindi")
     if not is_valid_api_key(api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
     try:
-        print(f"Received audio file: {file.filename}")
+        logger.info(f"Received audio file: {file.filename}, content type: {file.content_type}")
         
         # Save with unique name
-        temp_file = Path("temp_audio") / f"audio_{int(time.time())}.wav"
+        temp_file = Path("../temp_audio") / f"audio_{int(time.time())}.wav"
         
         # Save audio file
         with open(temp_file, "wb") as buffer:
             content = await file.read()
             buffer.write(content)
+        logger.info(f"Audio file saved to: {temp_file}, size: {len(content)} bytes")
         
         print(f"Saved audio to: {temp_file}")
 
         # Transcribe
         with open(temp_file, "rb") as audio_file:
-            print("Transcribing audio...")
+            logger.info("Transcribing audio...")
             transcript = client.audio.transcriptions.create(
                 model="whisper-1",
                 file=audio_file,
@@ -168,7 +179,7 @@ async def transcribe_audio(file: UploadFile = File(...), dialect: str = "hindi")
                 prompt=f"This is a conversation in {dialect} dialect of Hindi about agriculture, weather, or government schemes. Transcribe accurately.",
             )
             
-        print(f"Transcription result: {transcript.text}")
+        logger.info(f"Transcription result: {transcript.text}")
         
         # Clean up
         temp_file.unlink()
@@ -176,7 +187,7 @@ async def transcribe_audio(file: UploadFile = File(...), dialect: str = "hindi")
         return {"text": transcript.text, "dialect": dialect}
 
     except Exception as e:
-        print(f"Transcription Error: {str(e)}")
+        logger.error(f"Transcription Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # Update speak endpoint to use better voice settings
@@ -185,6 +196,7 @@ async def speak_text(query: Query):
     if not is_valid_api_key(api_key):
         raise HTTPException(status_code=401, detail="Invalid API key")
     try:
+        logger.info(f"Synthesizing speech for text: {query.text[:50]}...")
         response = client.audio.speech.create(
             model="tts-1",
             voice="shimmer",
@@ -195,6 +207,7 @@ async def speak_text(query: Query):
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
             tmp.write(response.content)
+            logger.info(f"Speech audio saved to: {tmp.name}, size: {len(response.content)} bytes")
             return FileResponse(
                 tmp.name, 
                 media_type="audio/mpeg", 
@@ -203,10 +216,23 @@ async def speak_text(query: Query):
             )
 
     except Exception as e:
-        print(f"TTS Error: {str(e)}")
+        logger.error(f"TTS Error: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # Add endpoint to get supported dialects
 @app.get("/dialects")
 async def get_dialects():
     return SUPPORTED_DIALECTS
+
+@app.get("/test-openai-key")
+async def test_openai_key():
+    if not is_valid_api_key(api_key):
+        raise HTTPException(status_code=401, detail="Invalid API key format. Please check your .env file.")
+    try:
+        # Attempt a simple API call, e.g., list models
+        models = client.models.list()
+        logger.info(f"Successfully listed {len(models.data)} OpenAI models.")
+        return {"status": "success", "message": f"Successfully connected to OpenAI. Found {len(models.data)} models.", "key_first_chars": api_key[:5]}
+    except Exception as e:
+        logger.error(f"OpenAI API key test failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"OpenAI API key test failed: {str(e)}")
